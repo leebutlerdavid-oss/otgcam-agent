@@ -1,0 +1,290 @@
+package com.otgcam.agent
+
+import android.media.MediaMetadataRetriever
+import com.otgcam.agent.model.AppConfig
+import com.otgcam.agent.model.CallSignal
+import com.otgcam.agent.model.UploadResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Handles all Telegram Bot API communications for the Agent.
+ *
+ * Responsibilities:
+ * - Upload captured photos and videos with retry-on-failure
+ * - Send and receive WebRTC signalling messages as Telegram text messages
+ * - Long-poll for incoming signals via getUpdates
+ *
+ * All functions are suspend and run on [Dispatchers.IO].
+ * Credentials are read from [AppConfig] and are never written to logcat.
+ *
+ * @param config Runtime configuration loaded from EncryptedSharedPreferences
+ */
+class TelegramUploader(private val config: AppConfig) {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .build()
+
+    private val baseUrl: String get() = "https://api.telegram.org/bot${config.botToken}"
+
+    /** Last processed update ID for long-polling offset. */
+    @Volatile
+    private var lastUpdateId: Long = 0L
+
+    private val timestampFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+
+    // ── Photo upload ──────────────────────────────────────────────────────────
+
+    /**
+     * Uploads [file] to Telegram as a photo (sendPhoto).
+     *
+     * On [java.io.IOException], retries once after a 3-second delay.
+     *
+     * @return [UploadResult.Success] with the Telegram file_id, or [UploadResult.Failure]
+     */
+    suspend fun uploadPhoto(file: File): UploadResult = withContext(Dispatchers.IO) {
+        val caption = "Photo captured at ${timestampFormat.format(Date())}"
+        return@withContext executeWithRetry {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", config.chatId)
+                .addFormDataPart(
+                    "photo", file.name,
+                    file.asRequestBody("image/jpeg".toMediaType())
+                )
+                .addFormDataPart("caption", caption)
+                .build()
+
+            val request = Request.Builder()
+                .url("$baseUrl/sendPhoto")
+                .post(body)
+                .build()
+
+            parseUploadResponse(request, file)
+        }
+    }
+
+    // ── Video upload ──────────────────────────────────────────────────────────
+
+    /**
+     * Uploads [file] to Telegram as a video (sendVideo).
+     * Uses [MediaMetadataRetriever] to populate the duration field.
+     *
+     * On [java.io.IOException], retries once after a 3-second delay.
+     *
+     * @return [UploadResult.Success] or [UploadResult.Failure]
+     */
+    suspend fun uploadVideo(file: File): UploadResult = withContext(Dispatchers.IO) {
+        val caption = "Video captured at ${timestampFormat.format(Date())}"
+        val durationSeconds = extractVideoDurationSeconds(file)
+
+        return@withContext executeWithRetry {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("chat_id", config.chatId)
+                .addFormDataPart(
+                    "video", file.name,
+                    file.asRequestBody("video/mp4".toMediaType())
+                )
+                .addFormDataPart("caption", caption)
+                .addFormDataPart("duration", durationSeconds.toString())
+                .build()
+
+            val request = Request.Builder()
+                .url("$baseUrl/sendVideo")
+                .post(body)
+                .build()
+
+            parseUploadResponse(request, file)
+        }
+    }
+
+    // ── Text message ─────────────────────────────────────────────────────────
+
+    /**
+     * Sends a plain text message to [config.chatId].
+     *
+     * @return true if Telegram confirmed ok=true
+     */
+    suspend fun sendTextMessage(text: String): Boolean = withContext(Dispatchers.IO) {
+        return@withContext try {
+            val json = JSONObject().apply {
+                put("chat_id", config.chatId)
+                put("text", text)
+            }
+            val requestBody = json.toString().toRequestBody("application/json".toMediaType())
+            val request = Request.Builder()
+                .url("$baseUrl/sendMessage")
+                .post(requestBody)
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val bodyString = response.body?.string() ?: return@withContext false
+                JSONObject(bodyString).optBoolean("ok", false)
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ── Signal sending ────────────────────────────────────────────────────────
+
+    /**
+     * Serialises [signal] to JSON and sends it as a Telegram text message.
+     *
+     * @return true on success
+     */
+    suspend fun sendSignal(signal: CallSignal): Boolean {
+        val json = JSONObject().apply {
+            put("event", signal.event)
+            putOpt("sdp", signal.sdp)
+            putOpt("candidate", signal.candidate)
+            put("videoEnabled", signal.videoEnabled)
+            put("agentId", signal.agentId.ifEmpty { config.agentId })
+        }
+        return sendTextMessage(json.toString())
+    }
+
+    // ── Long-polling ─────────────────────────────────────────────────────────
+
+    /**
+     * Blocking long-poll loop that delivers incoming [CallSignal] objects to [onSignal].
+     *
+     * The loop runs until the calling coroutine is cancelled.  On [java.io.IOException]
+     * it waits 5 seconds before retrying.  Only signals whose [CallSignal.agentId] matches
+     * [AppConfig.agentId] are delivered; all others are silently discarded.
+     */
+    suspend fun pollForSignals(onSignal: (CallSignal) -> Unit): Unit = withContext(Dispatchers.IO) {
+        while (coroutineContext.isActive) {
+            try {
+                val url = "$baseUrl/getUpdates" +
+                        "?offset=${lastUpdateId + 1}" +
+                        "&timeout=30" +
+                        "&allowed_updates=%5B%22message%22%5D" // ["message"]
+
+                val request = Request.Builder().url(url).get().build()
+
+                client.newCall(request).execute().use { response ->
+                    val bodyString = response.body?.string() ?: return@use
+                    val root = JSONObject(bodyString)
+                    if (!root.optBoolean("ok", false)) return@use
+
+                    val updates = root.optJSONArray("result") ?: return@use
+                    for (i in 0 until updates.length()) {
+                        val update = updates.getJSONObject(i)
+                        val updateId = update.optLong("update_id", 0L)
+                        if (updateId > lastUpdateId) lastUpdateId = updateId
+
+                        val text = update.optJSONObject("message")?.optString("text") ?: continue
+                        if (!text.startsWith("{")) continue
+
+                        val signal = parseSignal(text) ?: continue
+                        if (signal.agentId != config.agentId) continue
+
+                        onSignal(signal)
+                    }
+                }
+            } catch (e: Exception) {
+                // Wait before retry; do not spin on persistent errors
+                delay(5_000L)
+            }
+        }
+    }
+
+    // ── Private helpers ───────────────────────────────────────────────────────
+
+    /**
+     * Executes [block] and retries once on [java.io.IOException] after [RETRY_DELAY_MS].
+     */
+    private suspend fun executeWithRetry(block: () -> UploadResult): UploadResult {
+        return try {
+            block()
+        } catch (e: java.io.IOException) {
+            delay(RETRY_DELAY_MS)
+            try {
+                block()
+            } catch (e2: Exception) {
+                UploadResult.Failure(e2.message ?: "Unknown error after retry", File(""))
+            }
+        } catch (e: Exception) {
+            UploadResult.Failure(e.message ?: "Unknown error", File(""))
+        }
+    }
+
+    /**
+     * Executes [request], parses the Telegram JSON response, and returns an [UploadResult].
+     */
+    private fun parseUploadResponse(request: Request, file: File): UploadResult {
+        client.newCall(request).execute().use { response ->
+            val bodyString = response.body?.string()
+                ?: return UploadResult.Failure("Empty response body", file)
+            val root = JSONObject(bodyString)
+            return if (root.optBoolean("ok", false)) {
+                // file_id is buried inside result.photo[-1].file_id or result.video.file_id
+                val result = root.optJSONObject("result")
+                val fileId = result?.optJSONArray("photo")
+                    ?.getJSONObject((result.optJSONArray("photo")?.length() ?: 1) - 1)
+                    ?.optString("file_id")
+                    ?: result?.optJSONObject("video")?.optString("file_id")
+                    ?: "unknown"
+                UploadResult.Success(fileId, file.name)
+            } else {
+                val description = root.optString("description", "Telegram rejected the upload")
+                UploadResult.Failure(description, file)
+            }
+        }
+    }
+
+    /** Attempts to read video duration in whole seconds from the file metadata. */
+    private fun extractVideoDurationSeconds(file: File): Int {
+        return try {
+            val retriever = MediaMetadataRetriever()
+            retriever.setDataSource(file.absolutePath)
+            val durationMs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION
+            )?.toLongOrNull() ?: 0L
+            retriever.release()
+            (durationMs / 1000L).toInt()
+        } catch (e: Exception) {
+            0
+        }
+    }
+
+    /** Parses a JSON string into a [CallSignal], returning null on any parse error. */
+    private fun parseSignal(text: String): CallSignal? {
+        return try {
+            val obj = JSONObject(text)
+            CallSignal(
+                event = obj.optString("event"),
+                sdp = obj.optString("sdp").takeIf { it.isNotEmpty() },
+                candidate = obj.optString("candidate").takeIf { it.isNotEmpty() },
+                videoEnabled = obj.optBoolean("videoEnabled", false),
+                agentId = obj.optString("agentId")
+            )
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    companion object {
+        private const val RETRY_DELAY_MS = 3_000L
+    }
+}

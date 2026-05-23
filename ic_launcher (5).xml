@@ -1,0 +1,146 @@
+package com.otgcam.agent.ui
+
+import android.os.Bundle
+import android.text.InputType
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.Toast
+import androidx.fragment.app.Fragment
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.google.android.material.textfield.TextInputEditText
+import com.otgcam.agent.CameraService
+import com.otgcam.agent.MainActivity
+import com.otgcam.agent.R
+
+/**
+ * First-launch setup screen.
+ *
+ * Collects the Telegram bot token, chat ID, and agent ID from the operator,
+ * validates that all three are non-empty, and stores them in [EncryptedSharedPreferences].
+ * All three fields are masked by default (password input type) with a character-toggle.
+ * On successful save, the host [MainActivity] is instructed to show the main screen.
+ */
+class SetupFragment : Fragment() {
+
+    private lateinit var etBotToken: TextInputEditText
+    private lateinit var etChatId: TextInputEditText
+    private lateinit var etAgentId: TextInputEditText
+    private lateinit var btnSave: Button
+    private lateinit var btnToggleVisibility: Button
+
+    private var fieldsVisible: Boolean = false
+
+    // ── Fragment lifecycle ────────────────────────────────────────────────────
+
+    override fun onCreateView(
+        inflater: LayoutInflater,
+        container: ViewGroup?,
+        savedInstanceState: Bundle?
+    ): View = inflater.inflate(R.layout.fragment_setup, container, false)
+
+    override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        super.onViewCreated(view, savedInstanceState)
+
+        etBotToken = view.findViewById(R.id.et_bot_token)
+        etChatId   = view.findViewById(R.id.et_chat_id)
+        etAgentId  = view.findViewById(R.id.et_agent_id)
+        btnSave    = view.findViewById(R.id.btn_save_setup)
+        btnToggleVisibility = view.findViewById(R.id.btn_toggle_visibility)
+
+        // Default all fields to password (masked) input type
+        maskFields()
+
+        btnToggleVisibility.setOnClickListener {
+            fieldsVisible = !fieldsVisible
+            if (fieldsVisible) revealFields() else maskFields()
+            btnToggleVisibility.text = getString(
+                if (fieldsVisible) R.string.setup_hide_fields else R.string.setup_show_fields
+            )
+        }
+
+        btnSave.setOnClickListener { attemptSave() }
+    }
+
+    // ── Field visibility ──────────────────────────────────────────────────────
+
+    private fun maskFields() {
+        val maskedType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        etBotToken.inputType = maskedType
+        etChatId.inputType   = maskedType
+        etAgentId.inputType  = maskedType
+        // Move cursor to end after type change
+        etBotToken.setSelection(etBotToken.text?.length ?: 0)
+        etChatId.setSelection(etChatId.text?.length ?: 0)
+        etAgentId.setSelection(etAgentId.text?.length ?: 0)
+    }
+
+    private fun revealFields() {
+        val visibleType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        etBotToken.inputType = visibleType
+        etChatId.inputType   = visibleType
+        etAgentId.inputType  = visibleType
+        etBotToken.setSelection(etBotToken.text?.length ?: 0)
+        etChatId.setSelection(etChatId.text?.length ?: 0)
+        etAgentId.setSelection(etAgentId.text?.length ?: 0)
+    }
+
+    // ── Save logic ────────────────────────────────────────────────────────────
+
+    private fun attemptSave() {
+        val token  = etBotToken.text?.toString()?.trim() ?: ""
+        val chatId = etChatId.text?.toString()?.trim() ?: ""
+        val agentId = etAgentId.text?.toString()?.trim() ?: ""
+
+        if (token.isEmpty()) {
+            etBotToken.error = getString(R.string.error_field_required)
+            return
+        }
+        if (chatId.isEmpty()) {
+            etChatId.error = getString(R.string.error_field_required)
+            return
+        }
+        if (agentId.isEmpty()) {
+            etAgentId.error = getString(R.string.error_field_required)
+            return
+        }
+
+        try {
+            val masterKey = MasterKey.Builder(requireContext())
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            val prefs = EncryptedSharedPreferences.create(
+                requireContext(),
+                ENCRYPTED_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+            prefs.edit()
+                .putString(CameraService.KEY_BOT_TOKEN, token)
+                .putString(CameraService.KEY_CHAT_ID, chatId)
+                .putString(CameraService.KEY_AGENT_ID, agentId)
+                .apply()
+
+            // Mark setup as complete
+            requireContext().getSharedPreferences(PREFS_NAME, 0)
+                .edit().putBoolean(KEY_SETUP_COMPLETE, true).apply()
+
+            (activity as? MainActivity)?.showMainScreen()
+        } catch (e: Exception) {
+            Toast.makeText(
+                requireContext(),
+                getString(R.string.error_save_failed, e.message),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    companion object {
+        private const val ENCRYPTED_PREFS_NAME = "otgcam_secure_prefs"
+        private const val PREFS_NAME            = "otgcam_prefs"
+        const val KEY_SETUP_COMPLETE            = "setup_complete"
+    }
+}

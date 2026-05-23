@@ -1,0 +1,79 @@
+package com.otgcam.agent
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+
+/**
+ * Monitors USB device attachment and detachment events at the OS level.
+ *
+ * This runs independently of the camera library, so haptic feedback fires even
+ * before [CameraService] has fully initialised the camera client.
+ *
+ * UVC cameras are identified by USB device class 14 (Video) or by any interface
+ * within the device having class 14.
+ */
+class UsbMonitor(private val context: Context) {
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            when (intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    if (device != null && isUvcCamera(device)) {
+                        VibrationHelper.vibrateUvcEvent(context)
+                        broadcastStatus(context, "UVC camera attached: ${device.productName ?: device.deviceName}")
+                    }
+                }
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val device: UsbDevice? = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    if (device != null && isUvcCamera(device)) {
+                        VibrationHelper.vibrateUvcEvent(context)
+                        broadcastStatus(context, "UVC camera detached: ${device.productName ?: device.deviceName}")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Register the USB event receiver. Must be paired with [stop]. */
+    fun start() {
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        context.registerReceiver(receiver, filter)
+    }
+
+    /** Unregister the USB event receiver. Safe to call even if [start] was not called. */
+    fun stop() {
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (e: IllegalArgumentException) {
+            // Already unregistered — safe to ignore
+        }
+    }
+
+    /**
+     * Returns true if [device] is a UVC (USB Video Class) device.
+     *
+     * Checks both the device-level class (14) and all interface classes, because
+     * some composite devices report class 0 at the device level but class 14 on
+     * their video interface.
+     */
+    private fun isUvcCamera(device: UsbDevice): Boolean {
+        if (device.deviceClass == UVC_DEVICE_CLASS) return true
+        for (i in 0 until device.interfaceCount) {
+            if (device.getInterface(i).interfaceClass == UVC_DEVICE_CLASS) return true
+        }
+        return false
+    }
+
+    companion object {
+        /** USB device class code for Video (UVC). */
+        private const val UVC_DEVICE_CLASS = 14
+    }
+}

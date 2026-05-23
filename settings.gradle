@@ -1,0 +1,2 @@
+rootProject.name = "OTGCamAgent"
+include ':app'

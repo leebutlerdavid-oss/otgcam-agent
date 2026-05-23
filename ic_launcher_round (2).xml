@@ -1,0 +1,14 @@
+package com.otgcam.agent.model
+
+import java.io.File
+
+/**
+ * Represents the result of a Telegram file upload attempt.
+ */
+sealed class UploadResult {
+    /** Upload succeeded. [fileId] is the Telegram file_id; [fileName] is the local filename. */
+    data class Success(val fileId: String, val fileName: String) : UploadResult()
+
+    /** Upload failed. [reason] is a human-readable description; [file] is the local file for retry. */
+    data class Failure(val reason: String, val file: File) : UploadResult()
+}

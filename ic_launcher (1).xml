@@ -1,0 +1,19 @@
+package com.otgcam.agent.model
+
+/**
+ * A signal message exchanged between Agent and Receiver via Telegram text messages.
+ *
+ * @property event      One of: "call_request", "call_answer", "call_end",
+ *                      "live_start", "live_end", "ice_candidate"
+ * @property sdp        Serialised SDP offer or answer JSON string (nullable)
+ * @property candidate  Serialised ICE candidate JSON string (nullable)
+ * @property videoEnabled Whether the call includes a video track
+ * @property agentId    The Agent device identifier; used to filter signals
+ */
+data class CallSignal(
+    val event: String,
+    val sdp: String? = null,
+    val candidate: String? = null,
+    val videoEnabled: Boolean = false,
+    val agentId: String = ""
+)

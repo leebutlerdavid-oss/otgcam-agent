@@ -1,0 +1,84 @@
+package com.otgcam.agent
+
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+
+/**
+ * Haptic feedback helper for all OTGCam Agent events.
+ *
+ * All functions are idempotent and safe to call from any thread.
+ * Uses [VibrationEffect] on API 26+ and the legacy long-array form on API 21–25.
+ * Sound is never produced; only explicit timing arrays are used.
+ */
+object VibrationHelper {
+
+    /**
+     * One short vibration — 150 ms.
+     * Called immediately after a photo or video capture begins.
+     */
+    fun vibrateCaptureConfirm(context: Context) {
+        val timings = longArrayOf(0L, 150L)
+        vibrate(context, timings)
+    }
+
+    /**
+     * Two short vibrations — 150 ms on, 150 ms off, 150 ms on.
+     * Called when a photo or video upload completes successfully.
+     */
+    fun vibrateUploadSuccess(context: Context) {
+        val timings = longArrayOf(0L, 150L, 150L, 150L)
+        vibrate(context, timings)
+    }
+
+    /**
+     * Three short vibrations — 150 ms on, 100 ms off, 150 ms on, 100 ms off, 150 ms on.
+     * Called on the Agent when an incoming call is auto-accepted.
+     */
+    fun vibrateIncomingCallAccepted(context: Context) {
+        val timings = longArrayOf(0L, 150L, 100L, 150L, 100L, 150L)
+        vibrate(context, timings)
+    }
+
+    /**
+     * One continuous 3-second vibration.
+     * Called when the UVC camera is attached or detached.
+     */
+    fun vibrateUvcEvent(context: Context) {
+        val timings = longArrayOf(0L, 3000L)
+        vibrate(context, timings)
+    }
+
+    // ── Internal helpers ───────────────────────────────────────────────────────
+
+    /**
+     * Fires a vibration waveform. [timings] follows the standard Android pattern:
+     * index 0 = initial delay (ms), index 1 = on-time, index 2 = off-time, etc.
+     * Repeat is always -1 (no repeat).
+     */
+    @Suppress("DEPRECATION")
+    private fun vibrate(context: Context, timings: LongArray) {
+        val vibrator = getVibrator(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val effect = VibrationEffect.createWaveform(timings, /* repeat= */ -1)
+            vibrator.vibrate(effect)
+        } else {
+            vibrator.vibrate(timings, /* repeat= */ -1)
+        }
+    }
+
+    /**
+     * Returns the system [Vibrator], using the modern [VibratorManager] API on API 31+.
+     */
+    @Suppress("DEPRECATION")
+    private fun getVibrator(context: Context): Vibrator {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            manager.defaultVibrator
+        } else {
+            context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+    }
+}

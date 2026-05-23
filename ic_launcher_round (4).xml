@@ -1,0 +1,81 @@
+package com.otgcam.agent.ui
+
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+import com.otgcam.agent.R
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * RecyclerView adapter for displaying timestamped log entries.
+ *
+ * Maintains an in-memory list capped at [MAX_ENTRIES] lines.  The newest entry
+ * is always appended at the end; the caller should scroll to the last position
+ * after calling [addEntry].
+ */
+class LogAdapter : RecyclerView.Adapter<LogAdapter.LogViewHolder>() {
+
+    /** A single log line with timestamp and message text. */
+    data class LogEntry(val timestamp: String, val message: String)
+
+    private val entries = ArrayDeque<LogEntry>(MAX_ENTRIES)
+    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    // ── Public API ────────────────────────────────────────────────────────────
+
+    /**
+     * Appends [message] with the current timestamp.
+     * If the list exceeds [MAX_ENTRIES], the oldest entry is removed first.
+     * Must be called on the main thread.
+     */
+    fun addEntry(message: String) {
+        if (entries.size >= MAX_ENTRIES) {
+            entries.removeFirst()
+            notifyItemRemoved(0)
+        }
+        val entry = LogEntry(timestamp = timeFormat.format(Date()), message = message)
+        entries.addLast(entry)
+        notifyItemInserted(entries.size - 1)
+    }
+
+    /** Removes all log entries and notifies the adapter. */
+    fun clearAll() {
+        val count = entries.size
+        entries.clear()
+        notifyItemRangeRemoved(0, count)
+    }
+
+    // ── RecyclerView.Adapter ──────────────────────────────────────────────────
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): LogViewHolder {
+        val view = LayoutInflater.from(parent.context)
+            .inflate(R.layout.item_log_entry, parent, false)
+        return LogViewHolder(view)
+    }
+
+    override fun onBindViewHolder(holder: LogViewHolder, position: Int) {
+        holder.bind(entries[position])
+    }
+
+    override fun getItemCount(): Int = entries.size
+
+    // ── ViewHolder ────────────────────────────────────────────────────────────
+
+    class LogViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+        private val tvTimestamp: TextView = itemView.findViewById(R.id.tv_log_timestamp)
+        private val tvMessage: TextView = itemView.findViewById(R.id.tv_log_message)
+
+        fun bind(entry: LogEntry) {
+            tvTimestamp.text = entry.timestamp
+            tvMessage.text = entry.message
+        }
+    }
+
+    companion object {
+        private const val MAX_ENTRIES = 50
+    }
+}
